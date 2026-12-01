@@ -67,8 +67,8 @@ test('unanchored locations reject one record or drop one related location with s
       [x => { x.primaryLocation.path = 'link.js'; }, 'primaryLocation', /not a regular candidate blob/],
       [x => { x.primaryLocation.path = 'missing.js'; }, 'primaryLocation', /not a regular candidate blob/],
       [x => { x.primaryLocation.endLine = 3; }, 'primaryLocation', /outside immutable candidate.*a\.js:1-3.*2 lines/],
-      [x => { x.primaryLocation.startLine = 0; }, 'primaryLocation', /outside immutable candidate/],
-      [x => { x.primaryLocation.startLine = 2; x.primaryLocation.endLine = 1; }, 'primaryLocation', /outside immutable candidate/],
+      [x => { x.primaryLocation.startLine = 0; }, 'primaryLocation', /invalid source line range: a\.js:0-1/],
+      [x => { x.primaryLocation.startLine = 2; x.primaryLocation.endLine = 1; }, 'primaryLocation', /invalid source line range: a\.js:2-1/],
       [x => { x.relatedLocations[0].endLine = 3; }, 'relatedLocations[0]', /outside immutable candidate.*b\.js:1-3.*2 lines/],
       [x => { x.relatedLocations[0].path = 'link.js'; }, 'relatedLocations[0]', /not a regular candidate blob/],
     ];
@@ -177,6 +177,25 @@ test('bindery shape: one out-of-range related location no longer voids the quali
     assert.equal(failed.status, 'failed');
     assert.ok(failed.errors.some(e => e.path && /startLine\/endLine must be safe integers/.test(e.message)));
     assert.deepEqual(failed.warnings, []);
+  } finally { f.close(); }
+});
+
+test('impossible ranges reject before reading the blob, so an oversized blob cannot void valid siblings', async () => {
+  const { readSourceReport } = await import(modulePath);
+  // Generated at test time: larger than the 32 MiB git output buffer.
+  const large = 'x'.repeat(1023) + '\n';
+  const f = fixture({ 'a.js': 'one\ntwo\n', 'b.js': 'three\nfour\n', 'large.txt': large.repeat(33 * 1024) });
+  try {
+    const read = () => readSourceReport({ path: f.report, root: f.reports, phase: 'delivery', namespace: 'main' }, f.root, f.candidate);
+    for (const [startLine, endLine] of [[2, 1], [0, 1], [-3, -1]]) {
+      const bad = { ...record(), id: 'F2', primaryLocation: { path: 'large.txt', startLine, endLine } };
+      const related = { ...record(), id: 'F3', relatedLocations: [{ path: 'large.txt', startLine, endLine }] };
+      writeFileSync(f.report, block([record(), bad, related]));
+      const parsed = read();
+      assert.deepEqual(parsed.findings.map(x => [x.id, x.relatedLocations.length]), [['delivery:main:F1', 1], ['delivery:main:F3', 0]]);
+      assert.deepEqual(parsed.diagnostics.map(d => [d.code, d.findingId]), [['finding-rejected', 'delivery:main:F2'], ['related-location-dropped', 'delivery:main:F3']]);
+      for (const d of parsed.diagnostics) assert.match(d.message, new RegExp(`invalid source line range: large\\.txt:${startLine}-${endLine}`));
+    }
   } finally { f.close(); }
 });
 

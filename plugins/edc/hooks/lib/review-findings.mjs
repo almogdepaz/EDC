@@ -117,10 +117,12 @@ function locationShape(value) {
 // Anchoring is evidence: returns null when the range lies in a candidate text blob,
 // otherwise the reason. Never clamps or rewrites the declared range.
 function anchorProblem(value, anchors) {
+  const range = `${value.path}:${value.startLine}-${value.endLine}`;
+  // No blob can make these ranges valid; decide them without reading source.
+  if (value.startLine < 1 || value.endLine < value.startLine) return `invalid source line range: ${range} (requires 1 <= startLine <= endLine)`;
   const anchor = anchors(value.path);
   if (anchor.problem) return anchor.problem;
-  const range = `${value.path}:${value.startLine}-${value.endLine}`;
-  if (value.startLine < 1 || value.endLine < value.startLine || value.endLine > anchor.lines) {
+  if (value.endLine > anchor.lines) {
     return `source line range outside immutable candidate: ${range} (candidate has ${anchor.lines} lines)`;
   }
   return null;

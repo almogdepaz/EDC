@@ -131,7 +131,7 @@ Ordinary repository instructions, specs, and architecture docs remain available.
 
 ### Machine-readable findings (opt-in)
 
-Add `--findings-json <new-path>` to a combined differential `review` / `review-all` with an explicit base. EDC validates versioned records from every expected source report against the immutable candidate and exposes the artifact path/digest in its combined result. Human reports remain available; default and legacy behavior is unchanged. Full scope, existing destinations, malformed records, and missing machine coverage fail explicitly. See [the schema, provenance, and limitations](docs/structured-findings.md).
+Add `--findings-json <new-path>` to a combined differential `review` / `review-all` with an explicit base. EDC validates versioned records from every expected source report against the immutable candidate and exposes the artifact path/digest in its combined result. Human reports remain available; default and legacy behavior is unchanged. Full scope, existing destinations, malformed records, and missing machine coverage fail explicitly. A record whose location does not resolve in the candidate is rejected individually (or loses only the invalid related location) and is reported in `warnings`; other records survive. See [the schema, provenance, and limitations](docs/structured-findings.md).
 
 ### Worker concurrency and pi observability
 

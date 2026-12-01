@@ -180,6 +180,28 @@ test('bindery shape: one out-of-range related location no longer voids the quali
   } finally { f.close(); }
 });
 
+test('candidate anchor lookup ignores caller global pathspec settings', async () => {
+  const { readSourceReport } = await import(modulePath);
+  const f = fixture({ 'a.js': 'one\ntwo\n', 'b.js': 'three\nfour\n', '[x].js': 'one\n', '*.js': 'one\n' });
+  const settings = ['GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'];
+  const saved = Object.fromEntries(settings.map(name => [name, process.env[name]]));
+  try {
+    const glob = { ...record(), id: 'F2', primaryLocation: { path: '[x].js', startLine: 1, endLine: 1 }, relatedLocations: [{ path: '*.js', startLine: 1, endLine: 1 }] };
+    const wrongCase = { ...record(), id: 'F3', primaryLocation: { path: 'A.js', startLine: 1, endLine: 1 }, relatedLocations: [] };
+    writeFileSync(f.report, block([record(), glob, wrongCase]));
+    for (const name of [null, ...settings]) {
+      for (const other of settings) delete process.env[other];
+      if (name) process.env[name] = '1';
+      const parsed = readSourceReport({ path: f.report, root: f.reports, phase: 'security', namespace: 'module' }, f.root, f.candidate);
+      assert.deepEqual(parsed.findings.map(x => [x.id, x.relatedLocations.length]), [['security:module:F1', 1], ['security:module:F2', 1]], String(name));
+      assert.deepEqual(parsed.diagnostics.map(d => [d.code, d.findingId]), [['finding-rejected', 'security:module:F3']], String(name));
+    }
+  } finally {
+    for (const name of settings) { if (saved[name] === undefined) delete process.env[name]; else process.env[name] = saved[name]; }
+    f.close();
+  }
+});
+
 test('duplicate JSON keys cannot hide records behind an empty successful array', async () => {
   const { parseBlock } = await import(modulePath);
   assert.throws(() => parseBlock(block().replace('"findings":[', '"findings":[],"findings":[')), /duplicate JSON key/);

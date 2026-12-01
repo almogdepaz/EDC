@@ -76,9 +76,14 @@ export function publishArtifact(path, value) {
   try { writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`); fsyncSync(fd); } finally { closeSync(fd); }
   return { path: absolute, sha256: hash(readFileSync(absolute)), schemaVersion: 1 };
 }
+// Caller pathspec modes would reinterpret exact candidate paths (or reject the
+// explicit literal mode as incompatible), so they are removed and literal is forced.
+const pathspecModeVariables = ['GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'];
 function candidateGit(repo, commit, ...args) {
   requireThat(typeof commit === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit), 'immutable candidate commit required');
-  return execFileSync('git', args, { cwd: repo, maxBuffer: 32 * 1024 * 1024 });
+  const env = { ...process.env };
+  for (const name of pathspecModeVariables) delete env[name];
+  return execFileSync('git', ['--literal-pathspecs', ...args], { cwd: repo, env, maxBuffer: 32 * 1024 * 1024 });
 }
 // Per-record diagnostic codes published in the findings artifact `warnings`.
 const findingRejected = 'finding-rejected';
@@ -89,7 +94,7 @@ function sourceAnchors(repo, commit) {
   const cache = new Map();
   const resolveAnchor = path => {
     if (isAbsolute(path) || /[\\\x00-\x1f\x7f]/.test(path) || path.split('/').some(p => ['', '.', '..'].includes(p))) return { problem: `unsafe relative source path: ${JSON.stringify(path)}` };
-    const tree = candidateGit(repo, commit, 'ls-tree', '-z', commit, '--', `:(literal)${path}`).toString('utf8');
+    const tree = candidateGit(repo, commit, 'ls-tree', '-z', commit, '--', path).toString('utf8');
     const match = /^(100644|100755) blob ([a-f0-9]+)\t([^\0]+)\0$/.exec(tree);
     if (!match || match[3] !== path) return { problem: `source is not a regular candidate blob: ${path}` };
     const bytes = candidateGit(repo, commit, 'cat-file', 'blob', match[2]);

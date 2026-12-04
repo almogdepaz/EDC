@@ -76,32 +76,71 @@ export function publishArtifact(path, value) {
   try { writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`); fsyncSync(fd); } finally { closeSync(fd); }
   return { path: absolute, sha256: hash(readFileSync(absolute)), schemaVersion: 1 };
 }
+// Caller pathspec modes would reinterpret exact candidate paths (or reject the
+// explicit literal mode as incompatible), so they are removed and literal is forced.
+const pathspecModeVariables = ['GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'];
 function candidateGit(repo, commit, ...args) {
   requireThat(typeof commit === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit), 'immutable candidate commit required');
-  return execFileSync('git', args, { cwd: repo, maxBuffer: 32 * 1024 * 1024 });
+  const env = { ...process.env };
+  for (const name of pathspecModeVariables) delete env[name];
+  return execFileSync('git', ['--literal-pathspecs', ...args], { cwd: repo, env, maxBuffer: 32 * 1024 * 1024 });
 }
-function sourceBounds(repo, commit) {
+// Per-record diagnostic codes published in the findings artifact `warnings`.
+const findingRejected = 'finding-rejected';
+const relatedLocationDropped = 'related-location-dropped';
+// Resolves a structurally valid path to its candidate line count, or to the reason
+// it cannot anchor evidence. Git/infrastructure failures still throw.
+function sourceAnchors(repo, commit) {
   const cache = new Map();
+  const resolveAnchor = path => {
+    if (isAbsolute(path) || /[\\\x00-\x1f\x7f]/.test(path) || path.split('/').some(p => ['', '.', '..'].includes(p))) return { problem: `unsafe relative source path: ${JSON.stringify(path)}` };
+    const tree = candidateGit(repo, commit, 'ls-tree', '-z', commit, '--', path).toString('utf8');
+    const match = /^(100644|100755) blob ([a-f0-9]+)\t([^\0]+)\0$/.exec(tree);
+    if (!match || match[3] !== path) return { problem: `source is not a regular candidate blob: ${path}` };
+    const bytes = candidateGit(repo, commit, 'cat-file', 'blob', match[2]);
+    let source;
+    try { source = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return { problem: `non-UTF-8 source: ${path}` }; }
+    if (source.includes('\0')) return { problem: `binary source: ${path}` };
+    return { lines: source === '' ? 0 : source.split('\n').length - (source.endsWith('\n') ? 1 : 0) };
+  };
   return path => {
-    text(path, 'source path');
-    requireThat(!isAbsolute(path) && !/[\\\x00-\x1f\x7f]/.test(path) && !path.split('/').some(p => ['', '.', '..'].includes(p)), 'unsafe relative source path');
-    if (!cache.has(path)) {
-      const tree = candidateGit(repo, commit, 'ls-tree', '-z', commit, '--', `:(literal)${path}`).toString('utf8');
-      const match = /^(100644|100755) blob ([a-f0-9]+)\t([^\0]+)\0$/.exec(tree);
-      requireThat(match && match[3] === path, `source is not a regular candidate blob: ${path}`);
-      const bytes = candidateGit(repo, commit, 'cat-file', 'blob', match[2]);
-      const source = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      requireThat(!source.includes('\0'), `binary source: ${path}`);
-      cache.set(path, source === '' ? 0 : source.split('\n').length - (source.endsWith('\n') ? 1 : 0));
-    }
+    if (!cache.has(path)) cache.set(path, resolveAnchor(path));
     return cache.get(path);
   };
 }
-function location(value, bounds) {
+// Location shape is schema; failing it voids the report like any malformed record.
+function locationShape(value) {
   keys(value, ['path', 'startLine', 'endLine'], 'location');
-  requireThat(Number.isSafeInteger(value.startLine) && Number.isSafeInteger(value.endLine) && value.startLine >= 1 && value.endLine >= value.startLine && value.endLine <= bounds(value.path), 'source line range outside immutable candidate');
+  text(value.path, 'source path');
+  requireThat(Number.isSafeInteger(value.startLine) && Number.isSafeInteger(value.endLine), 'location startLine/endLine must be safe integers');
 }
-function validateRecord(value, source, bounds) {
+// Anchoring is evidence: returns null when the range lies in a candidate text blob,
+// otherwise the reason. Never clamps or rewrites the declared range.
+function anchorProblem(value, anchors) {
+  const range = `${value.path}:${value.startLine}-${value.endLine}`;
+  // No blob can make these ranges valid; decide them without reading source.
+  if (value.startLine < 1 || value.endLine < value.startLine) return `invalid source line range: ${range} (requires 1 <= startLine <= endLine)`;
+  const anchor = anchors(value.path);
+  if (anchor.problem) return anchor.problem;
+  if (value.endLine > anchor.lines) {
+    return `source line range outside immutable candidate: ${range} (candidate has ${anchor.lines} lines)`;
+  }
+  return null;
+}
+function anchorRecord(record, anchors) {
+  const diagnostic = (code, field, location, message) => ({ code, findingId: record.id, field, location, message });
+  const primary = anchorProblem(record.primaryLocation, anchors);
+  if (primary) return { finding: null, diagnostics: [diagnostic(findingRejected, 'primaryLocation', record.primaryLocation, primary)] };
+  const diagnostics = [], relatedLocations = [];
+  record.relatedLocations.forEach((location, index) => {
+    const problem = anchorProblem(location, anchors);
+    if (problem) diagnostics.push(diagnostic(relatedLocationDropped, `relatedLocations[${index}]`, location, problem));
+    else relatedLocations.push(location);
+  });
+  requireThat(relatedLocations.length + diagnostics.length === record.relatedLocations.length, 'related location accounting drift');
+  return { finding: { ...record, relatedLocations }, diagnostics };
+}
+function validateRecord(value, source) {
   keys(value, ['id', 'title', 'severity', 'primaryLocation', 'relatedLocations', 'description', 'impact', 'recommendation', 'verification'], 'finding');
   for (const field of ['id', 'title', 'description', 'impact', 'recommendation']) text(value[field], field);
   requireThat(['critical', 'high', 'medium', 'low', 'blocker', 'important', 'advisory'].includes(value.severity), 'invalid severity');
@@ -114,9 +153,9 @@ function validateRecord(value, source, bounds) {
     requireThat(/^[A-Za-z0-9._-]+$/.test(id), 'invalid module-local finding ID');
     id = prefix + id;
   }
-  location(value.primaryLocation, bounds);
+  locationShape(value.primaryLocation);
   requireThat(Array.isArray(value.relatedLocations), 'relatedLocations must be an array');
-  value.relatedLocations.forEach(x => location(x, bounds));
+  value.relatedLocations.forEach(locationShape);
   keys(value.verification, ['evidence', 'limitations'], 'verification');
   texts(value.verification.evidence, 'verification evidence');
   requireThat(value.verification.evidence.length > 0, 'verification evidence required');
@@ -162,15 +201,23 @@ export function readSourceReport(source, repo, commit) {
   candidateGit(repo, commit, 'cat-file', '-e', `${commit}^{commit}`);
   const bytes = privateBytes(source.path, source.root);
   const block = parseBlock(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-  const bounds = sourceBounds(repo, commit);
-  const findings = block.findings.map(x => validateRecord(x, source, bounds));
-  requireThat(new Set(findings.map(x => x.id)).size === findings.length, 'duplicate/conflicting finding IDs');
-  return { status: block.status, limitations: block.limitations, findings, provenance: { phase: source.phase, namespace: source.namespace, path: resolve(source.path), sha256: hash(bytes) } };
+  // Every declared record passes schema validation before any candidate anchoring.
+  const records = block.findings.map(x => validateRecord(x, source));
+  requireThat(new Set(records.map(x => x.id)).size === records.length, 'duplicate/conflicting finding IDs');
+  const anchors = sourceAnchors(repo, commit);
+  const findings = [], diagnostics = [];
+  for (const record of records) {
+    const anchored = anchorRecord(record, anchors);
+    if (anchored.finding) findings.push(anchored.finding);
+    diagnostics.push(...anchored.diagnostics);
+  }
+  requireThat(findings.length + diagnostics.filter(d => d.code === findingRejected).length === records.length, 'finding accounting drift');
+  return { status: block.status, limitations: block.limitations, records, findings, diagnostics, provenance: { phase: source.phase, namespace: source.namespace, path: resolve(source.path), sha256: hash(bytes) } };
 }
 
 export function collectFindings({ repo, commit, base, kind, registry, phaseResults }) {
   candidateGit(repo, commit, 'cat-file', '-e', `${commit}^{commit}`);
-  const artifact = { schemaVersion: 1, kind: 'edc-findings', candidate: { commit, base, kind }, status: 'success', phases: phaseResults, reports: [], findings: [], errors: [] };
+  const artifact = { schemaVersion: 1, kind: 'edc-findings', candidate: { commit, base, kind }, status: 'success', phases: phaseResults, reports: [], findings: [], warnings: [], errors: [] };
   const ids = new Set();
   for (const phase of phases) {
     try {
@@ -178,7 +225,8 @@ export function collectFindings({ repo, commit, base, kind, registry, phaseResul
       const runRoot = dirname(dirname(resolve(registry)));
       requireThat(typeof descriptor.root === 'string' && inside(runRoot, resolve(descriptor.root)), 'source root outside private runs');
       requireThat(Array.isArray(descriptor.sources) && descriptor.sources.length > 0, `${phase}: no expected sources`);
-      const phaseFindings = [];
+      // Declared records, before anchoring, so synthesis must copy them unchanged.
+      const phaseRecords = [];
       for (const source of descriptor.sources) {
         try {
           requireThat(source.phase === phase && source.root === descriptor.root, 'source phase/root mismatch');
@@ -190,17 +238,20 @@ export function collectFindings({ repo, commit, base, kind, registry, phaseResul
           const report = readSourceReport(source, repo, commit);
           artifact.reports.push({ ...report.provenance, status: report.status, limitations: report.limitations });
           if (report.status !== 'complete') artifact.status = 'success-with-warning';
-          for (const finding of report.findings) {
-            requireThat(!ids.has(finding.id), `duplicate/conflicting ID: ${finding.id}`);
-            ids.add(finding.id); phaseFindings.push(finding);
-            artifact.findings.push({ ...finding, phase, report: report.provenance });
+          for (const record of report.records) {
+            requireThat(!ids.has(record.id), `duplicate/conflicting ID: ${record.id}`);
+            ids.add(record.id); phaseRecords.push(record);
           }
+          for (const finding of report.findings) artifact.findings.push({ ...finding, phase, report: report.provenance });
+          for (const diagnostic of report.diagnostics) artifact.warnings.push({ phase, namespace: source.namespace, path: report.provenance.path, ...diagnostic });
         } catch (error) { artifact.errors.push({ phase, path: source.path, message: error.message }); }
       }
       if (phase === 'quality') {
         const synthesis = readSourceReport({ path: descriptor.synthesis, root: descriptor.root, phase, namespace: null }, repo, commit);
         const order = xs => [...xs].sort((a, b) => a.id.localeCompare(b.id));
-        requireThat(isDeepStrictEqual(order(synthesis.findings), order(phaseFindings)), 'quality synthesis lost, changed, or duplicated canonical records');
+        // Synthesis anchors the same records against the same commit, so its
+        // diagnostics duplicate the source diagnostics already published.
+        requireThat(isDeepStrictEqual(order(synthesis.records), order(phaseRecords)), 'quality synthesis lost, changed, or duplicated canonical records');
         const complexity = privateBytes(descriptor.complexity, descriptor.root).toString('utf8');
         requireThat(!complexity.split(/\r?\n/).includes(marker), 'complexity must reference IDs, not duplicate machine records');
         artifact.reports.push({ ...synthesis.provenance, status: synthesis.status, limitations: synthesis.limitations });
@@ -209,7 +260,7 @@ export function collectFindings({ repo, commit, base, kind, registry, phaseResul
     } catch (error) { artifact.errors.push({ phase, message: error.message }); }
   }
   if (artifact.errors.length || phaseResults.some(p => p.status === 'failed' || p.exitCode !== 0)) artifact.status = 'failed';
-  else if (phaseResults.some(p => p.status !== 'success' || p.childExitCode !== 0)) artifact.status = 'success-with-warning';
+  else if (artifact.warnings.length || phaseResults.some(p => p.status !== 'success' || p.childExitCode !== 0)) artifact.status = 'success-with-warning';
   return artifact;
 }
 

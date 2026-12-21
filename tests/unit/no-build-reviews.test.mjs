@@ -73,6 +73,8 @@ for path in paths:
                                 'relatedLocations':[{'path':'src/old.js','startLine':1,'endLine':1}],
                                 'description':'zero becomes three', 'impact':'extra attempts occur', 'recommendation':'default only absence',
                                 'verification':{'evidence':['candidate blobs inspected'], 'limitations':['not executed']}}]
+                    if os.environ.get('EDC_TEST_RELATED_PAST_EOF') == '1' and 'AUDIT WORKER TASK' in prompt:
+                        records[0]['relatedLocations'][0]['endLine'] = 2
             if os.environ.get('EDC_TEST_SYNTHESIS_LOSS') == '1' and 'AUDIT SYNTHESIS TASK' in prompt:
                 records = []
             limitations = json.loads(os.environ.get('EDC_TEST_REPORT_LIMITATIONS', '[]'))
@@ -263,10 +265,12 @@ for (const mode of ['relative', 'absolute', 'alias', 'legacy-traversal']) {
   });
 }
 
-test('opt-in nonempty records flow through all lenses and quality synthesis without semantic deduplication', () => {
+for (const literal of [false, true]) test(`opt-in nonempty records flow through all lenses and quality synthesis without semantic deduplication${literal ? ' (GIT_LITERAL_PATHSPECS=1)' : ''}`, () => {
   const f = fixture();
   try {
     f.env.EDC_TEST_STRUCTURED = '1'; f.env.EDC_TEST_FINDING = '1';
+    // Caller pathspec settings must not turn candidate anchor lookups into model anchor rejections.
+    if (literal) f.env.GIT_LITERAL_PATHSPECS = '1';
     const path = join(f.root, 'findings.json');
     writeFileSync(join(f.root, 'src/new.js'), 'mutable poison');
     const r = f.run('edc-review-all.sh', ['HEAD', '--base', f.base, '--committed-only', '--ignore-context', '--findings-json', path]);
@@ -275,7 +279,35 @@ test('opt-in nonempty records flow through all lenses and quality synthesis with
     assert.equal(artifact.findings.length, 3);
     assert.equal(new Set(artifact.findings.map(x => x.id)).size, 3);
     for (const finding of artifact.findings) assert.equal(finding.relatedLocations[0].path, 'src/old.js');
+    assert.deepEqual(artifact.warnings, []);
     assert.equal(artifact.candidate.commit, f.candidate);
+  } finally { f.close(); }
+});
+
+test('one past-EOF related location drops only that location; review-all promotes and keeps every record', () => {
+  const f = fixture();
+  try {
+    f.env.EDC_TEST_STRUCTURED = '1'; f.env.EDC_TEST_FINDING = '1'; f.env.EDC_TEST_RELATED_PAST_EOF = '1';
+    f.env.EDC_RESULT_FILE = join(f.root, '.git/combined.json');
+    const path = join(f.root, 'findings.json');
+    const r = f.run('edc-review-all.sh', ['HEAD', '--base', f.base, '--committed-only', '--ignore-context', '--findings-json', path]);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const artifact = JSON.parse(readFileSync(path, 'utf8'));
+    const result = JSON.parse(readFileSync(f.env.EDC_RESULT_FILE, 'utf8'));
+    assert.deepEqual(artifact.errors, []);
+    assert.equal(artifact.status, 'success-with-warning');
+    assert.equal(result.status, 'success-with-warning');
+    assert.equal(result.findings.status, 'success-with-warning');
+    assert.match(result.message, /structured findings warnings/);
+    assert.equal(artifact.findings.length, 3);
+    const quality = artifact.findings.find(x => x.phase === 'quality');
+    assert.deepEqual(quality.relatedLocations, []);
+    for (const finding of artifact.findings.filter(x => x.phase !== 'quality')) assert.equal(finding.relatedLocations[0].endLine, 1);
+    assert.equal(artifact.warnings.length, 1);
+    assert.equal(artifact.warnings[0].code, 'related-location-dropped');
+    assert.equal(artifact.warnings[0].findingId, quality.id);
+    assert.deepEqual(artifact.warnings[0].location, { path: 'src/old.js', startLine: 1, endLine: 2 });
+    assert.match(readFileSync(join(f.root, 'edc-context/reports/issues.md'), 'utf8'), /edc-findings-v1/, 'canonical quality report promoted');
   } finally { f.close(); }
 });
 

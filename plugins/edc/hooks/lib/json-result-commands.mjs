@@ -232,7 +232,8 @@ function aggregateReviewAll(args) {
       if (artifact.status === "success-with-warning" && result.status === "success") {
         result.status = "success-with-warning";
         result.reasonCode = "success-with-warning";
-        result.message = "review-all completed with structured coverage warnings";
+        result.message = "review-all completed with structured findings warnings";
+        result.hint = "inspect findings artifact report statuses/limitations and warnings for incomplete coverage or rejected evidence locations";
       }
     } catch (error) {
       result.status = "failed"; result.exitCode = 1;

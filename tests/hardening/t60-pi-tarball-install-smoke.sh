@@ -48,6 +48,23 @@ cat > "$AGENT_DIR/settings.json" <<EOF
 }
 EOF
 
+# Pi 1.6+ warns on stderr in RPC mode when no model is available, and the isolated
+# agent directory has no credentials. Declare one model on an unused loopback
+# endpoint with the documented dummy key (docs/models.md) so startup has a model.
+# No credential is read and the test makes no model call (--offline, get_commands).
+cat > "$AGENT_DIR/models.json" <<'EOF'
+{
+  "providers": {
+    "edc-smoke-loopback": {
+      "baseUrl": "http://127.0.0.1:9/v1",
+      "api": "openai-completions",
+      "apiKey": "edc-smoke-unused",
+      "models": [{ "id": "edc-smoke-unused" }]
+    }
+  }
+}
+EOF
+
 (
   cd "$PROJECT_DIR"
   git init -q
@@ -69,14 +86,14 @@ rpc_output="$(
     | PI_CODING_AGENT_DIR="$AGENT_DIR" pi --mode rpc --no-session --offline 2>"$TMP/rpc.stderr"
 )"
 
-node --input-type=module - "$rpc_output" "$TMP/rpc.stderr" "$PROJECT_DIR" <<'NODE'
+EDC_PI_VERSION="$(PI_CODING_AGENT_DIR="$AGENT_DIR" pi --version 2>&1 | head -n 1)" node --input-type=module - "$rpc_output" "$TMP/rpc.stderr" "$PROJECT_DIR" <<'NODE'
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const [rawOutput, stderrPath, projectDir] = process.argv.slice(2);
 const stderr = readFileSync(stderrPath, "utf-8");
-assert.equal(stderr.trim(), "", `pi rpc stderr should be empty, got: ${stderr}`);
+assert.equal(stderr.trim(), "", `pi rpc stderr should be empty (pi ${process.env.EDC_PI_VERSION}), got: ${stderr}`);
 
 const lines = rawOutput.trim().split(/\n/).filter(Boolean).map((line) => JSON.parse(line));
 const response = lines.find((line) => line.id === "cmds" && line.command === "get_commands");

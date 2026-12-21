@@ -76,7 +76,7 @@ has_partial_v2() {
   [ -d "$CTX" ] || return 1
   if [ ! -f "$MANIFEST" ]; then
     # context dir exists but no manifest → partial
-    if find "$CTX" -mindepth 1 -print -quit 2>/dev/null | grep -q .; then
+    if find "$CTX" -mindepth 1 -print -quit 2>/dev/null | grep . >/dev/null; then
       return 0
     fi
     return 1

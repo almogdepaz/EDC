@@ -250,3 +250,98 @@ def convert_reports(reports, bounds, producer):
     for item in output:
         unique.setdefault(encoded(item), item)
     return list(unique.values())
+
+
+def convert_structured_findings(artifact, bounds, producer, head, base):
+    """Opt-in future conversion; never changes the pinned runner or its scores.
+
+    Bounds must come from the caller's immutable regular head blobs, not the
+    mutable worktree. Related locations survive in the complete message while
+    ReviewBench retains its single primary anchor and exact five-field shape.
+    """
+    def require(condition, message):
+        if not condition:
+            raise AdapterError(message)
+
+    def fields(value, names, optional=()):
+        require(isinstance(value, dict) and set(names) <= set(value) <= set(names) | set(optional),
+                "missing/unknown structured fields")
+
+    def text(value):
+        require(isinstance(value, str) and bool(value.strip()), "nonempty structured text required")
+
+    def strings(value, nonempty=False):
+        require(isinstance(value, list) and (not nonempty or bool(value)), "structured text array required")
+        for item in value:
+            text(item)
+
+    def source_location(value):
+        fields(value, ("path", "startLine", "endLine"))
+        path = safe_relative(value["path"])
+        start, end = value["startLine"], value["endLine"]
+        require(type(start) is int and type(end) is int and path in bounds
+                and type(bounds[path]) is int and 1 <= start <= end <= bounds[path], "invalid immutable source range")
+        return f"{path}:{start}-{end}"
+
+    # Older v1 exports omit warnings. A rejected or dropped location is not a clean result.
+    fields(artifact, ("schemaVersion", "kind", "candidate", "status", "phases", "reports", "findings", "errors"),
+           optional=("warnings",))
+    require(artifact.get("warnings", []) == [], "structured findings contain warnings")
+    require(type(artifact["schemaVersion"]) is int and artifact["schemaVersion"] == 1
+            and artifact["kind"] == "edc-findings", "unsupported structured findings schema")
+    require(artifact["status"] == "success" and artifact["errors"] == [], "incomplete structured findings")
+    fields(artifact["candidate"], ("commit", "base", "kind"))
+    require(artifact["candidate"] == {"commit": head, "base": base, "kind": "committed"}, "wrong immutable candidate")
+    for sha in (head, base):
+        require(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", sha), "invalid candidate SHA")
+    text(producer)
+    phases = artifact["phases"]
+    require(isinstance(phases, list) and all(isinstance(p, dict) for p in phases)
+            and [p.get("phase") for p in phases] == ["security", "delivery", "quality"], "missing/duplicate phases")
+    for phase in phases:
+        require(phase.get("status") == "success" and type(phase.get("exitCode")) is int
+                and phase["exitCode"] == 0 and type(phase.get("childExitCode")) is int
+                and phase["childExitCode"] == 0, "failed/partial review phase")
+    require(isinstance(artifact["reports"], list) and bool(artifact["reports"]), "report provenance required")
+    provenance = []
+    for report in artifact["reports"]:
+        fields(report, ("phase", "namespace", "path", "sha256", "status", "limitations"))
+        require(report["phase"] in ("security", "delivery", "quality")
+                and report["status"] == "complete", "unreviewed source report")
+        text(report["path"])
+        require((report["namespace"] is None and report["phase"] == "quality")
+                or (isinstance(report["namespace"], str) and re.fullmatch(r"[A-Za-z0-9._-]+", report["namespace"])), "invalid report namespace")
+        require(isinstance(report["sha256"], str) and re.fullmatch(r"[a-f0-9]{64}", report["sha256"]), "invalid report digest")
+        strings(report["limitations"])
+        provenance.append({key: report[key] for key in ("phase", "namespace", "path", "sha256")})
+    source_phases = {report["phase"] for report in provenance if report["namespace"] is not None}
+    require(source_phases == {"security", "delivery", "quality"}
+            and any(report["namespace"] is None for report in provenance), "missing source or synthesis provenance")
+    require(len({(report["phase"], report["namespace"]) for report in provenance}) == len(provenance), "duplicate report provenance")
+    require(isinstance(artifact["findings"], list), "findings array required")
+    output, ids = [], set()
+    for item in artifact["findings"]:
+        fields(item, ("id", "phase", "title", "severity", "primaryLocation", "relatedLocations",
+                      "description", "impact", "recommendation", "verification", "report"))
+        for field in ("id", "title", "description", "impact", "recommendation"):
+            text(item[field])
+        require(item["phase"] in ("security", "delivery", "quality") and re.fullmatch(
+            re.escape(item["phase"]) + r":[A-Za-z0-9._-]+:[A-Za-z0-9._-]+", item["id"]), "invalid finding identity")
+        require(item["id"] not in ids, "duplicate/conflicting finding ID")
+        ids.add(item["id"])
+        require(item["severity"] in ("critical", "high", "medium", "low", "blocker", "important", "advisory"), "invalid severity")
+        require(item["report"] in provenance and item["report"]["phase"] == item["phase"]
+                and item["report"]["namespace"] == item["id"].split(":")[1], "unbound report provenance")
+        primary = source_location(item["primaryLocation"])
+        require(isinstance(item["relatedLocations"], list), "related locations required")
+        related = [source_location(loc) for loc in item["relatedLocations"]]
+        fields(item["verification"], ("evidence", "limitations"))
+        strings(item["verification"]["evidence"], nonempty=True)
+        strings(item["verification"]["limitations"])
+        message = (f"{item['id']} [{item['severity']}] {item['title']}\n"
+                   f"primary: {primary}\nrelated: {', '.join(related) or 'none'}\n"
+                   f"{item['description']}\nimpact: {item['impact']}\nrecommendation: {item['recommendation']}\n"
+                   f"verification: {json.dumps(item['verification'], ensure_ascii=False)}")
+        loc = item["primaryLocation"]
+        output.append(dict(file=loc["path"], start_line=loc["startLine"], end_line=loc["endLine"], message=message, producer=producer))
+    return output

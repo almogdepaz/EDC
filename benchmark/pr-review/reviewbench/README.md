@@ -97,6 +97,67 @@ locations must be a single explicit `file:line`, `file:start-end` or `file:Lstar
 
 all four final reports are required. failed phases, warning statuses, coverage-gap markers, unsupported reports, absent usage, wrong observed provider/model and corrupt outputs stop publication. a parse failure can never become `findings: []`. raw reports remain available for diagnosis. this deliberately narrow parser may reject otherwise reasonable production prose; do not weaken it or add a model repair call after a paid failure without approval.
 
+## structured conversion (offline, opt-in)
+
+`adapter.convert_structured_findings(artifact, bounds, producer, head, base)` converts a version-1 `edc review --findings-json` artifact for a committed candidate. supply the exact head and base commit IDs and a mapping of regular head paths to line counts from immutable blobs. it rejects incomplete phases or reports, warnings, wrong candidate identity, invalid locations, duplicate IDs and missing provenance. older artifacts without a `warnings` field remain supported. an unavailable or warned review is not a clean review with zero findings.
+
+the primary location supplies the single benchmark anchor. the five output fields are `file`, `start_line`, `end_line`, `message`, and `producer`. the message retains the canonical ID, description, impact, recommendation, verification and related locations. the pinned `run.py` still uses the original Markdown converter. neither this function nor the diagnostics below changes official scoring.
+
+## offline recall diagnostics
+
+`diagnostics.py` reads existing hash-bound native inputs and optional explicit adjudications without providers, retries, or input mutation. production uses Python standard libraries only:
+
+```sh
+python3 diagnostics.py manifest.json --output new-diagnostic.json
+python3 diagnostics.py manifest.json --adjudications adjudications.json --output new-adjudicated-diagnostic.json
+```
+
+the output must not exist. supply the existing input files, not hand-transcribed reference-indexed matches or stripped classifications. unsupported layouts reject rather than silently losing fields or inventing misses. supported envelopes:
+
+- candidates: `{ "pr": <identity>, "agent": "edc", "findings": [{ "file": "src/a.py", "start_line": 1, "end_line": 2, "message": "complete finding text", "producer": "edc" }] }`. `agent` is optional. optional `related_locations` uses `{file, start_line, end_line}` entries.
+- references: persisted native `GoldenSet`, `{ "pr_key": "<native PR key>", "pr": <identity>, "findings": [...] }`, as defined and produced in pinned `scripts/golden/pipeline.ts` and persisted/loaded by `scripts/eval/eval.ts`. each row requires `file`, `start_line`, `end_line`, `message`, `producer`, `tp_fp` (`tp` or `fp`), `severity` (`high`, `medium`, or `low`), and `category`. retain every row and its original index, including false positives. optional text fields are `scope`, `difficulty`, `context_required`, `tp_fp_justification`, `severity_justification`, and `category_justification`. optional `source` must be an object; its arbitrary JSON values, including nested metadata, remain unchanged. `related_locations` remains supported. the scorer-only projection is not a supported persisted reference envelope.
+- official correspondences: native `MatchResult`, `{ "pr": <identity>, "candidate_count": 1, "golden_count": 2, "raw_correspondences": [{ "candidate_index": 0, "matched_golden_indices": [] }] }`. counts must equal the supplied arrays. every candidate requires an explicit row, including empty matches. missing candidates, malformed/error rows, wrong counts, and invalid candidate indices reject the diagnostic.
+- all three `pr` objects must equal the manifest identity, including `pr_number`. reference `pr_key` must match pinned `scripts/lib/types.ts:prKey`: remove the first `https://github.com/` occurrence, replace the first `/` with `_`, then append `_<pr_number>-<first eight head characters>`. for `https://github.com/synthetic/example`, PR 7, and head beginning `aaaaaaaa`, the key is `synthetic_example_7-aaaaaaaa`. missing/wrong keys, missing producers, and non-object source metadata reject without stripping fields.
+
+normalization is a coverage-only Python port of `resolveForScoring` at ReviewBench `f223ce33558a6d211fd222b1f7ff2fd7b44403d4`, with source hashes recorded in `diagnostics.py`. the first row for each candidate wins. duplicate golden indices collapse; noninteger/out-of-range indices are ignored exactly as the pinned resolver does. booleans are not integers; integral JSON numbers are. later candidate rows remain in the raw artifact and hash binding even when ignored for coverage. one-to-one precision assignments do not restrict recall coverage. see `REVIEWBENCH-LICENSE.txt` for upstream attribution.
+
+manifest:
+
+```json
+{
+  "schemaVersion": 1,
+  "identity": {"repo": "owner/repository", "pr_number": 123, "base": "<full lowercase commit SHA>", "head": "<full lowercase commit SHA>"},
+  "inputs": {
+    "candidates": {"path": "candidates.json", "sha256": "<exact-byte SHA256>"},
+    "references": {"path": "references.json", "sha256": "<exact-byte SHA256>"},
+    "correspondences": {"path": "correspondences.json", "sha256": "<exact-byte SHA256>"}
+  }
+}
+```
+
+paths are relative to the manifest directory. input files must be single-link regular UTF-8 files without traversal or symlink directories. additional evidence receipts can use names such as `support_trace`. hashes bind exact existing bytes, not reformatted JSON. duplicate JSON keys are invalid. `input_binding` hashes the identity, all input hashes, and normalization provenance (algorithm, upstream revision/source hashes, and the diagnostic implementation's SHA256). changed inputs, identity, or normalization invalidate old adjudications. hashes bind submitted bytes, not external authenticity; they cannot prove that a caller supplied the original official files.
+
+default dispositions are `unreviewed`. an adjudication file has `schemaVersion: 1`, the same `identity`, the exact `input_binding`, and an `entries` array. each entry has:
+
+- `reference_index` and `disposition`: `unresolved`, `genuine_omission`, `already_reported`, `reference_disputed`, `reference_stale`, or `reference_conditional` (explicit `unreviewed` is also accepted);
+- `kind`: `direct`, `cross-file`, `bundled`, or `qualified` for `already_reported`; otherwise an empty string;
+- `candidate_indices`: nonempty for `already_reported`; otherwise empty;
+- `rationale`: a meaningful explanation, at least 20 characters;
+- `evidence`: nonempty `{ "input": "candidates", "quote": "exact excerpt from that hash-bound input" }` entries, at least 12 characters per quote. already-reported adjudications require an excerpt from a selected candidate's message. use bound support files for temporal/environmental disputes.
+
+quote validation proves attribution to frozen input bytes, **not** semantic equivalence or truth. the reviewer owns the reasoning. file/range overlap, including related locations, appears only as `inspection_candidates`; it never gives credit.
+
+schema-2 output preserves the validated `reference_pr_key`, every original reference row (including `source`), and native `raw_correspondences`. `all_reference_coverage` counts correspondence coverage across all rows. `official`, `official_by_severity`, and `official_by_category` count only true-positive references, matching the pinned grounded-recall denominator and coverage. each row distinguishes `official_eligible`, `official_covered`, and `correspondence_covered`; `correspondence_candidate_indices` retains normalized contributing candidates. false-positive-only matches therefore do not increase official recall. audit dispositions never change these counts; no adjusted official score or precision score is emitted. manifest and adjudication envelopes remain schema 1; old stripped inputs are rejected.
+
+the synthetic differential test imports the **actual** pinned resolver/scorer and `prKey` helper, checks all recorded source hashes (including persisted producer/consumer schemas), and compares key derivation, TP/FP, duplicate-candidate, invalid-index, many-to-many, zero-TP, and zero-candidate cases. persisted-envelope tests also verify metadata types, row retention, and exact-byte hashes using noncanonical whitespace and Unicode. no live pipeline or evaluation entrypoint is executed. it needs an existing checkout and Node with TypeScript stripping (verified on Node 24.1.0, which emits an experimental warning):
+
+```sh
+REVIEWBENCH_OFFICIAL_ROOT=/path/to/existing/pinned/review-bench \
+  PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s benchmark/tests -p 'test_review_contracts*.py'
+```
+
+without `REVIEWBENCH_OFFICIAL_ROOT`, only that differential test skips; ordinary production-path tests still run. a supplied checkout with wrong source hashes or an incompatible Node runtime fails rather than silently skipping. no install, host-specific default path, or live judge is used. these deterministic tests do not establish improved model recall or replace an authorized held-out evaluation.
+
 ## artifacts and resume
 
 `RB_ARTIFACT_DIR` retains:

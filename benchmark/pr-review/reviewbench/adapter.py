@@ -314,8 +314,9 @@ def convert_structured_findings(artifact, bounds, producer, head, base):
         require(isinstance(report["sha256"], str) and re.fullmatch(r"[a-f0-9]{64}", report["sha256"]), "invalid report digest")
         strings(report["limitations"])
         provenance.append({key: report[key] for key in ("phase", "namespace", "path", "sha256")})
-    require({report["phase"] for report in provenance} == {"security", "delivery", "quality"}
-            and any(report["phase"] == "quality" and report["namespace"] is None for report in provenance), "missing source or synthesis provenance")
+    source_phases = {report["phase"] for report in provenance if report["namespace"] is not None}
+    require(source_phases == {"security", "delivery", "quality"}
+            and any(report["namespace"] is None for report in provenance), "missing source or synthesis provenance")
     require(len({(report["phase"], report["namespace"]) for report in provenance}) == len(provenance), "duplicate report provenance")
     require(isinstance(artifact["findings"], list), "findings array required")
     output, ids = [], set()

@@ -95,6 +95,14 @@ class StructuredConversionTests(unittest.TestCase):
                 with self.assertRaisesRegex(adapter.AdapterError, "unreviewed source report"):
                     adapter.convert_structured_findings(incomplete, {"src/a.py": 2, "src/b.py": 2}, "edc", HEAD, BASE)
 
+    def test_empty_review_requires_both_quality_source_and_synthesis(self):
+        value = dict(artifact(), findings=[], warnings=[])
+        self.assertEqual(adapter.convert_structured_findings(value, {}, "edc", HEAD, BASE), [])
+        for namespace in ("mapping", None):
+            remaining = [r for r in value["reports"] if not (r["phase"] == "quality" and r["namespace"] == namespace)]
+            with self.subTest(missing=namespace), self.assertRaisesRegex(adapter.AdapterError, "missing source or synthesis"):
+                adapter.convert_structured_findings(dict(value, reports=remaining), {}, "edc", HEAD, BASE)
+
     def test_rejects_partial_wrong_candidate_duplicates_and_invalid_related_location(self):
         mutations = [
             lambda a: a.update(status="success-with-warning"),
